@@ -6,12 +6,14 @@
 
 Etapas (en orden):
   bronze_batch     CSV de Landing → Bronze Parquet (7 fuentes) + quarantine de filas corruptas/duplicadas
-  silver_masters   dim_org (SCD2), dim_user (email hasheado), dim_resource (tags), fact_billing (USD)
+  silver_masters   dim_org (SCD2), dim_user (email hasheado), dim_resource (tags), fact_billing (USD), fact_tickets (Q06)
+  gold_batch       revenue_by_org_month (Q4) y tickets_by_org_date (Q3) desde Silver
   bronze_stream    Structured Streaming JSONL → Bronze (watermark + dedup event_id + checkpoint)
-  silver_gold      Structured Streaming sobre Bronze → foreachBatch: Silver + quarantine + Gold (+ upsert Cassandra)
+  silver_gold      Structured Streaming sobre Bronze → foreachBatch: Silver + quarantine + Gold de uso y GenAI (Q5)
+                   (+ upsert Cassandra de Q1)
   reconcile        Balance Landing vs Bronze: tardíos descartados por el watermark → quarantine/late_events
   anomalies        cost_anomaly_mart (z robusto MAD por servicio+métrica)
-  serving          Cassandra: esquema, carga completa de Q1, tabla Q2 (top-N 14 días) y consultas
+  serving          Cassandra: esquema, carga completa de Q1, tabla Q2 (top-N 14 días), Q3, Q4 y Q5
 Cada etapa escribe filas en _metadata/run_log; si falla queda FAILED con el error y la corrida se corta.
 """
 from __future__ import annotations
@@ -29,7 +31,7 @@ from . import transforms as T
 from .common import ROOT, RunLog, load_config, load_dotenv, new_run_id, spark_session
 from .schemas import BATCH_SOURCES, EVENT_SCHEMA
 
-STAGES = ["bronze_batch", "silver_masters", "bronze_stream", "silver_gold", "reconcile", "anomalies", "serving"]
+STAGES = ["bronze_batch", "silver_masters", "gold_batch", "bronze_stream", "silver_gold", "reconcile", "anomalies", "serving"]
 
 
 def p(cfg, zone, *parts) -> str:
@@ -120,6 +122,42 @@ def silver_masters(spark: SparkSession, cfg: dict, log: RunLog) -> None:
                         f"Q09 nota_credito={fact.filter('flag_credit_note').count()} "
                         f"Q10 credits_imputados={fact.filter('flag_credits_imputed').count()}")
 
+    with log.stage("silver_masters", "fact_tickets") as m:
+        snap, _ = latest_snapshot(spark, cfg, "support_tickets")
+        fact = T.conform_tickets(snap, tuple(cfg["quality"]["csat_range"])).drop("ingest_date")
+        write_partitioned(fact, p(cfg, "silver", "fact_tickets"), "created_month")
+        m.update(rows_in=snap.count(), rows_out=fact.count(),
+                 detail=f"Q06 csat_fuera_de_rango={fact.filter('flag_csat_out_of_range').count()} "
+                        f"abiertos={fact.filter('is_open').count()}")
+
+
+# ====================================================================== Gold batch
+def gold_batch(spark: SparkSession, cfg: dict, log: RunLog) -> None:
+    """Marts de las fuentes batch (consigna 7.3): FinOps revenue_by_org_month y Soporte tickets_by_org_date."""
+    with log.stage("gold_batch", "revenue_by_org_month") as m:
+        billing = spark.read.parquet(p(cfg, "silver", "fact_billing"))
+        dim_org = spark.read.parquet(p(cfg, "silver", "dim_org"))
+        mart = T.build_revenue_by_org_month(billing, dim_org).withColumn("gold_run_id", F.lit(log.run_id))
+        path = p(cfg, "gold", "revenue_by_org_month")
+        write_partitioned(mart, path, "month")
+        written = spark.read.parquet(path)
+        # Control de cuadre (B-02): el revenue del mart tiene que ser igual a la suma de total_usd de fact_billing.
+        total_silver = billing.agg(F.sum("total_usd")).first()[0] or 0.0
+        total_gold = written.agg(F.sum("revenue_usd")).first()[0] or 0.0
+        m.update(rows_in=billing.count(), rows_out=written.count(),
+                 detail=f"revenue_usd={total_gold:.2f} fact_billing_total_usd={total_silver:.2f} "
+                        f"cuadra={abs(total_gold - total_silver) < 0.01}")
+
+    with log.stage("gold_batch", "tickets_by_org_date") as m:
+        tickets = spark.read.parquet(p(cfg, "silver", "fact_tickets"))
+        mart = T.build_tickets_by_org_date(tickets).withColumn("gold_run_id", F.lit(log.run_id))
+        path = p(cfg, "gold", "tickets_by_org_date")
+        write_partitioned(mart, path, "date")
+        written = spark.read.parquet(path)
+        m.update(rows_in=tickets.count(), rows_out=written.count(),
+                 detail=f"tickets={written.agg(F.sum('tickets')).first()[0]} "
+                        f"criticos={written.filter(F.col('severity') == 'critical').agg(F.sum('tickets')).first()[0]}")
+
 
 # ====================================================================== streaming
 def _save_progress(cfg, name: str, query, run_id: str) -> list[dict]:
@@ -209,6 +247,15 @@ def process_event_dates(spark, cfg, log: RunLog, dates: list, batch_id, serving=
         detail += f" upsert_cassandra={serving.upsert_usage(gold_dates, log.run_id)}"
     log.add("gold_usage", f"org_daily_usage_by_service[batch {batch_id}]", n_silver, n_gold, started=started,
             detail=detail)
+
+    # Mart GenAI (Q5): mismas fechas afectadas y mismo overwrite dinámico → hereda la idempotencia y el late data.
+    started = time.time()
+    genai = T.build_genai_tokens_by_org_date(silver_dates).withColumn("gold_run_id", F.lit(log.run_id))
+    genai_path = p(cfg, "gold", "genai_tokens_by_org_date")
+    write_partitioned(genai, genai_path, "date")
+    n_genai = spark.read.parquet(genai_path).filter(F.col("date").isin(dates)).count() if exists(genai_path) else 0
+    log.add("gold_genai", f"genai_tokens_by_org_date[batch {batch_id}]", n_silver, n_genai, started=started,
+            detail=f"fechas={len(dates)}")
     return dict(bronze=n_in, silver=n_silver, quarantine=n_q, gold=n_gold)
 
 
@@ -317,6 +364,21 @@ def serve(spark: SparkSession, cfg: dict, log: RunLog, serving) -> None:
         n = serving.replace_top14(top, log.run_id)
         m.update(rows_in=top.count(), rows_out=serving.count("cost_14d_by_org_service"),
                  detail=f"as_of={as_of} inserts={n}")
+    with log.stage("serving", "tickets_by_severity_day") as m:
+        tickets = spark.read.parquet(p(cfg, "gold", "tickets_by_org_date"))
+        n = serving.upsert_tickets(T.tickets_by_severity_day(tickets), log.run_id)
+        m.update(rows_in=tickets.count(), rows_out=serving.count("tickets_by_severity_day"),
+                 detail=f"upserts={n} destino={serving.target}")
+    with log.stage("serving", "revenue_by_org_month") as m:
+        revenue = spark.read.parquet(p(cfg, "gold", "revenue_by_org_month"))
+        n = serving.upsert_revenue(revenue, log.run_id)
+        m.update(rows_in=revenue.count(), rows_out=serving.count("revenue_by_org_month"),
+                 detail=f"upserts={n} destino={serving.target}")
+    with log.stage("serving", "genai_by_org_day") as m:
+        genai = spark.read.parquet(p(cfg, "gold", "genai_tokens_by_org_date")).withColumnRenamed("date", "usage_date")
+        n = serving.upsert_genai(genai, log.run_id)
+        m.update(rows_in=genai.count(), rows_out=serving.count("genai_by_org_day"),
+                 detail=f"upserts={n} destino={serving.target}")
 
 
 # ====================================================================== CLI
@@ -359,6 +421,8 @@ def main(argv=None) -> None:
                 bronze_batch(spark, cfg, log)
             elif stage == "silver_masters":
                 silver_masters(spark, cfg, log)
+            elif stage == "gold_batch":
+                gold_batch(spark, cfg, log)
             elif stage == "bronze_stream":
                 bronze_stream(spark, cfg, log)
             elif stage == "silver_gold":

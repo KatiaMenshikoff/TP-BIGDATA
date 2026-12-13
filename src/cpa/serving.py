@@ -17,6 +17,13 @@ from .common import ROOT
 
 USAGE_COLS = ["org_id", "usage_date", "service", "daily_cost_usd", "requests", "cpu_hours", "storage_gb_hours",
               "genai_tokens", "carbon_kg", "events", "events_value_unparseable", "org_name", "plan_tier"]
+TICKETS_COLS = ["severity", "ticket_date", "tickets", "sla_breached_tickets", "sla_breach_rate", "open_tickets",
+                "csat_avg", "csat_responses", "orgs"]
+REVENUE_COLS = ["org_id", "month", "org_name", "invoices", "currencies", "subtotal_usd", "credits_usd", "taxes_usd",
+                "revenue_usd", "fx_rate_to_usd", "invoices_fx_suspicious", "invoices_credit_note",
+                "invoices_credits_imputed"]
+GENAI_COLS = ["org_id", "usage_date", "genai_tokens", "genai_cost_usd", "cost_with_tokens_usd",
+              "cost_per_1k_tokens_usd", "events", "events_with_tokens", "org_name"]
 
 
 class Serving:
@@ -74,6 +81,26 @@ class Serving:
             "INSERT INTO cost_14d_by_org_service (org_id, as_of_date, cost_14d_usd, service, requests_14d, "
             "window_start, run_id) VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
 
+    def _upsert(self, table: str, df: DataFrame, cols: list[str], run_id: str) -> int:
+        """INSERT por clave primaria completa (upsert idempotente) de las columnas `cols` + run_id y updated_at."""
+        now = datetime.now(timezone.utc)
+        rows = [tuple(r[c] for c in cols) + (run_id, now) for r in df.select(*cols).toLocalIterator()]
+        marks = ", ".join("?" * (len(cols) + 2))
+        return self._concurrent(f"INSERT INTO {table} ({', '.join(cols + ['run_id', 'updated_at'])}) VALUES ({marks})",
+                                rows)
+
+    def upsert_tickets(self, by_severity_day: DataFrame, run_id: str) -> int:
+        """Q3: tickets_by_org_date re-agregado por severidad × día → tickets_by_severity_day."""
+        return self._upsert("tickets_by_severity_day", by_severity_day, TICKETS_COLS, run_id)
+
+    def upsert_revenue(self, revenue: DataFrame, run_id: str) -> int:
+        """Q4: Gold revenue_by_org_month → revenue_by_org_month."""
+        return self._upsert("revenue_by_org_month", revenue, REVENUE_COLS, run_id)
+
+    def upsert_genai(self, genai: DataFrame, run_id: str) -> int:
+        """Q5: Gold genai_tokens_by_org_date (con `date` renombrada a usage_date) → genai_by_org_day."""
+        return self._upsert("genai_by_org_day", genai, GENAI_COLS, run_id)
+
     # ------------------------------------------------------------ consultas
     def q1_usage_range(self, org_id: str, start: date, end: date) -> list:
         return list(self.session.execute(
@@ -85,6 +112,22 @@ class Serving:
         return list(self.session.execute(
             "SELECT service, cost_14d_usd, requests_14d, window_start, as_of_date FROM cost_14d_by_org_service "
             "WHERE org_id = %s AND as_of_date = %s LIMIT %s", (org_id, as_of, n)))
+
+    def q3_critical_tickets(self, start: date, end: date, severity: str = "critical") -> list:
+        return list(self.session.execute(
+            "SELECT ticket_date, tickets, sla_breached_tickets, sla_breach_rate, open_tickets, csat_avg, orgs "
+            "FROM tickets_by_severity_day WHERE severity = %s AND ticket_date >= %s AND ticket_date <= %s",
+            (severity, start, end)))
+
+    def q4_revenue(self, org_id: str) -> list:
+        return list(self.session.execute(
+            "SELECT month, currencies, subtotal_usd, credits_usd, taxes_usd, revenue_usd, fx_rate_to_usd "
+            "FROM revenue_by_org_month WHERE org_id = %s", (org_id,)))
+
+    def q5_genai(self, org_id: str, start: date, end: date) -> list:
+        return list(self.session.execute(
+            "SELECT usage_date, genai_tokens, genai_cost_usd, cost_per_1k_tokens_usd, events, events_with_tokens "
+            "FROM genai_by_org_day WHERE org_id = %s AND usage_date >= %s AND usage_date <= %s", (org_id, start, end)))
 
     def count(self, table: str) -> int:
         return self.session.execute(f"SELECT COUNT(*) FROM {table}").one()[0]

@@ -11,6 +11,6 @@ LAKE="${1:-datalake}"
 for z in bronze silver gold quarantine _checkpoints _metadata; do rm -rf "${LAKE:?}/$z"; done
 echo "Lake reiniciado: $LAKE (landing intacta: $(find "$LAKE/landing" -type f 2>/dev/null | wc -l | tr -d ' ') archivos)"
 if [ "$KEEP_CASSANDRA" = 0 ] && docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^cpa-cassandra$'; then
-  docker exec cpa-cassandra cqlsh -e "TRUNCATE cpa.usage_by_org_day_service; TRUNCATE cpa.cost_14d_by_org_service;" 2>/dev/null \
+  docker exec cpa-cassandra cqlsh -e "TRUNCATE cpa.usage_by_org_day_service; TRUNCATE cpa.cost_14d_by_org_service; TRUNCATE cpa.tickets_by_severity_day; TRUNCATE cpa.revenue_by_org_month; TRUNCATE cpa.genai_by_org_day;" 2>/dev/null \
     && echo "Cassandra: tablas de cpa vaciadas" || echo "Cassandra: keyspace cpa todavía no existe"
 fi
