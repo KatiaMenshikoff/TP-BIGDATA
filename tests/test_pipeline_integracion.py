@@ -65,8 +65,11 @@ def test_stream_balance_quarantine_e_idempotencia(spark, lake):
     assert counts == dict(bronze=3, silver=2, quarantine=1, gold=1)
     gold = spark.read.parquet(lake["paths"]["gold"] + "/org_daily_usage_by_service").first()
     assert gold.events == 2 and gold.requests == 10 and gold.events_value_unparseable == 1
+    # Mart GenAI (Q5)
+    assert [(r.events, r.genai_tokens) for r in spark.read.parquet(genai_path).collect()] == [(2, 200)]
 
     # Re-ejecución: el checkpoint evita releer archivos; Silver/Gold se reescriben con el mismo resultado.
     pipeline.bronze_stream(spark, lake, log)
     assert spark.read.parquet(lake["paths"]["bronze"] + "/usage_events").count() == 3
     assert pipeline.process_event_dates(spark, lake, log, dates, 1) == counts
+    assert spark.read.parquet(genai_path).count() == 1 # el reproceso no duplica el mart GenAI

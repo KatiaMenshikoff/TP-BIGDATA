@@ -137,3 +137,82 @@ def test_top_14_dias_respeta_la_ventana(spark):
                                   "org_id string, usage_date date, service string, daily_cost_usd double, requests double")
     r = T.top_services_window(daily, "2025-08-31", 14).first()
     assert r.cost_14d_usd == 6.0                      # 17/08 queda fuera: ventana 18/08–31/08
+
+
+TICKETS = ("ticket_id string, org_id string, category string, severity string, created_at date, resolved_at date, "
+           "csat double, sla_breached boolean")
+
+
+def test_q06_csat_fuera_de_rango_queda_nulo_con_flag(spark):
+    d = date(2025, 8, 1)
+    df = spark.createDataFrame([("t1", "o1", "Billing ", "CRITICAL", d, date(2025, 8, 3), 7.0, True),
+                                ("t2", "o1", "billing", "low", d, None, 4.0, False),
+                                ("t3", "o1", "billing", "low", d, None, None, False)], TICKETS)
+    out = {r.ticket_id: r for r in T.conform_tickets(df, (1, 5)).collect()}
+    assert out["t1"].csat is None and out["t1"].flag_csat_out_of_range
+    assert out["t1"].severity == "critical" and out["t1"].category == "billing"
+    assert out["t1"].resolution_days == 2 and not out["t1"].is_open and out["t1"].created_month == d
+    assert out["t2"].csat == 4.0 and not out["t2"].flag_csat_out_of_range and out["t2"].is_open
+    assert out["t3"].csat is None and not out["t3"].flag_csat_out_of_range      # nulo de origen: no es Q06
+
+
+def test_tickets_mart_y_q3_recalculan_tasas_desde_conteos(spark):
+    d, d2 = date(2025, 8, 30), date(2025, 8, 31)
+    df = spark.createDataFrame([("t1", "a", "x", "critical", d, None, 5.0, True),
+                                ("t2", "a", "x", "critical", d, d, None, False),
+                                ("t3", "b", "x", "critical", d, d, 3.0, True),
+                                ("t4", "a", "x", "low", d, d, 2.0, False),
+                                ("t5", "b", "x", "high", d2, None, None, False)], TICKETS)
+    mart = T.build_tickets_by_org_date(T.conform_tickets(df, (1, 5)))
+    rows = {(r.org_id, r.severity): r for r in mart.collect()}
+    a = rows[("a", "critical")]
+    assert a.tickets == 2 and a.sla_breached_tickets == 1 and a.sla_breach_rate == 0.5 and a.open_tickets == 1
+    assert a.csat_responses == 1 and a.csat_avg == 5.0
+
+    q3 = {(r.severity, r.ticket_date): r for r in T.tickets_by_severity_day(mart).collect()}
+    c = q3[("critical", d)]
+    # 2 breaches / 3 tickets = 0,6667 (promediar las tasas de las orgs daría 0,75)
+    assert c.tickets == 3 and c.sla_breached_tickets == 2 and c.sla_breach_rate == pytest.approx(0.6667)
+    assert c.csat_avg == 4.0 and c.csat_responses == 2 and c.orgs == 2 and c.open_tickets == 1
+    h = q3[("high", d2)]
+    assert h.csat_responses == 0 and h.csat_avg is None # sin CSAT: nulo, no error
+    assert len(q3) == 3
+
+
+def test_revenue_suma_usd_y_fx_nulo_con_varias_monedas(spark):
+    billing = T.conform_billing(spark.sql("""SELECT * FROM VALUES
+        ('i1', 'o1', DATE'2025-06-01', CAST(100 AS DECIMAL(12,2)), CAST(NULL AS DECIMAL(12,2)), CAST(21 AS DECIMAL(12,2)), 'USD', 1.0D),
+        ('i2', 'o2', DATE'2025-06-01', CAST(1000 AS DECIMAL(12,2)), CAST(0 AS DECIMAL(12,2)), CAST(0 AS DECIMAL(12,2)), 'ARS', 0.0015D),
+        ('i3', 'o2', DATE'2025-06-01', CAST(10 AS DECIMAL(12,2)), CAST(0 AS DECIMAL(12,2)), CAST(0 AS DECIMAL(12,2)), 'eur', 1.1D)
+        AS t(invoice_id, org_id, month, subtotal, credits, taxes, currency, exchange_rate_to_usd)"""), (0.99, 1.01))
+    dim_org = spark.createDataFrame([("o1", "Org 1", True), ("o1", "Org 1 vieja", False)],
+                                    "org_id string, org_name string, is_current boolean")
+    out = {r.org_id: r for r in T.build_revenue_by_org_month(billing, dim_org).collect()}
+    o1, o2 = out["o1"], out["o2"]
+    assert o1.revenue_usd == pytest.approx(121.0) and o1.fx_rate_to_usd == 1.0 and o1.currencies == "USD"
+    assert o1.invoices == 1 and o1.invoices_credits_imputed == 1 and o1.org_name == "Org 1" # sólo la versión vigente
+    assert o2.invoices == 2 and o2.currencies == "ARS,EUR" and o2.fx_rate_to_usd is None # dos monedas: sin FX único
+    assert o2.revenue_usd == pytest.approx(1.5 + 11.0) and o2.org_name is None
+    # Cuadre: el revenue del mart es igual a la suma de total_usd de fact_billing
+    assert sum(r.revenue_usd for r in out.values()) == pytest.approx(sum(r.total_usd for r in billing.collect()))
+
+
+def test_genai_v1_sin_tokens_queda_nulo_y_conserva_el_costo(spark, dims):
+    v1 = dict(schema_version=1, carbon_kg=None, genai_tokens=None)
+    df = events(spark, [dict(event_id="e1", timestamp="2025-07-17T10:00:00Z", cost_usd_increment=2.0, **v1),
+                        dict(event_id="e2", genai_tokens=1000.0, cost_usd_increment=3.0),
+                        dict(event_id="e3", genai_tokens=500.0, cost_usd_increment=1.5),
+                        dict(event_id="e4", service="compute", genai_tokens=None, cost_usd_increment=9.0),
+                        dict(event_id="e5", cost_usd_increment=0.5, **v1)])
+    valid, _ = T.conform_events(df, *dims)
+    mart = T.build_genai_tokens_by_org_date(T.enrich_events(T.event_features(valid), *dims))
+    out = {r.date: r for r in mart.collect()}
+    assert len(out) == 2 # compute no entra al mart
+    old = out[date(2025, 7, 17)]
+    assert old.genai_tokens is None and old.genai_cost_usd == 2.0 and old.cost_per_1k_tokens_usd is None
+    assert old.events == 1 and old.events_with_tokens == 0 and old.max_schema_version == 1
+    new = out[date(2025, 7, 20)]
+    assert new.genai_tokens == 1500 and new.genai_cost_usd == pytest.approx(5.0)
+    # el costo por 1.000 tokens usa sólo los eventos con tokens: 4,5 USD / 1.500 tokens
+    assert new.cost_with_tokens_usd == pytest.approx(4.5) and new.cost_per_1k_tokens_usd == pytest.approx(3.0)
+    assert new.events == 3 and new.events_with_tokens == 2 and new.org_name == "Org A"
