@@ -144,6 +144,31 @@ evidence/            salidas que demuestran la ejecución (E1, e2/ y final/)
 - **3 tablas y consultas Cassandra nuevas** (Q3, Q4 y Q5): las 5 consultas de la consigna 7.4 leen una sola partición cada una.
 - **4 pruebas nuevas** de los marts y un chequeo del mart GenAI en la prueba de integración del stream.
 
+## Resultados de la entrega final
+
+Corrida completa del 14/12/2026 (commit `85ba96d`, las 8 etapas en OK). Evidencia en `evidence/final/`.
+
+- **Balance:** 43.200 eventos en Landing = 43.200 en Bronze (0 duplicados, 0 tardíos, 0 sin clave).
+- **Silver:** 42.989 eventos válidos + 211 en quarantine (Q02). `fact_tickets`: 1.000 tickets, 40 con CSAT fuera de rango (Q06) y 240 abiertos.
+- **Gold:**
+
+| Mart | Filas | Control |
+|---|---|---|
+| `org_daily_usage_by_service` | 11.050 | idéntico al MapReduce de la E1 (0 claves de diferencia) |
+| `revenue_by_org_month` | 240 | revenue total 164.184,89 USD = suma de `fact_billing` |
+| `tickets_by_org_date` | 984 | 1.000 tickets, 56 críticos |
+| `genai_tokens_by_org_date` | 1.131 | 60 fechas |
+| `cost_anomaly_mart` | 11.050 | 191 eventos anómalos (0,44 %), 7,5 % del costo, 69 orgs |
+
+- **Cassandra (5 tablas):** `usage_by_org_day_service` 11.050 · `cost_14d_by_org_service` 262 · `tickets_by_severity_day` 364 · `revenue_by_org_month` 240 · `genai_by_org_day` 1.131.
+- **Consultas** (`infra/cql/02_consultas.cql`):
+  - Q1: 14 filas (servicio × día) de una org entre el 05/08 y el 07/08/2025.
+  - Q2: costo de los últimos 14 días por servicio al 31/08/2025; GenAI encabeza con 545,56 USD.
+  - Q3: 17 tickets críticos en 15 días de agosto, ninguno con SLA incumplido.
+  - Q4: revenue de `org_pbhsahxt` en jun (0,93 USD, ARS), jul (1.209,85 USD, EUR) y ago (2.533,82 USD, USD).
+  - Q5: del 14 al 17/07 los tokens quedan nulos (schema v1) y desde el 18/07 aparecen (8.464, 7.846, 3.260 y 2.758).
+- **Pruebas:** 28 passed (`evidence/tests_output.txt`).
+
 ## Limitaciones
 - Sin Delta Lake: la idempotencia se resuelve con overwrite dinámico por partición (D-02).
 - La tabla Q3 particiona por severidad (4 particiones): a escala de años habría que agregar un bucket de mes (D-16).
