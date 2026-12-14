@@ -1,0 +1,12 @@
+root
+ |-- org_id: string (nullable = true)
+ |-- genai_tokens: long (nullable = true)
+ |-- genai_cost_usd: double (nullable = true)
+ |-- cost_with_tokens_usd: double (nullable = true)
+ |-- events: long (nullable = true)
+ |-- events_with_tokens: long (nullable = true)
+ |-- max_schema_version: integer (nullable = true)
+ |-- org_name: string (nullable = true)
+ |-- cost_per_1k_tokens_usd: double (nullable = true)
+ |-- gold_run_id: string (nullable = true)
+ |-- date: date (nullable = true)

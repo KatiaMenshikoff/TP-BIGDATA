@@ -1,0 +1,12 @@
+root
+ |-- org_id: string (nullable = true)
+ |-- severity: string (nullable = true)
+ |-- tickets: long (nullable = true)
+ |-- sla_breached_tickets: long (nullable = true)
+ |-- open_tickets: long (nullable = true)
+ |-- csat_responses: long (nullable = true)
+ |-- csat_sum: double (nullable = true)
+ |-- sla_breach_rate: double (nullable = true)
+ |-- csat_avg: double (nullable = true)
+ |-- gold_run_id: string (nullable = true)
+ |-- date: date (nullable = true)
