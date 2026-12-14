@@ -1,7 +1,7 @@
 # Registro de decisiones (ADR ligero)
 
 Formato: contexto → decisión → **trade-offs frente a las alternativas** → consecuencias → evidencia.
-Estado: ✅ aceptada · 🟡 abierta · 🔁 reemplazada. Versión 2.0 (Entrega 2, 09/11/2026).
+Estado: ✅ aceptada · 🟡 abierta · 🔁 reemplazada. Versión 2.1 (entrega final: D-16 a D-19). Versión 2.0 (Entrega 2, 09/11/2026).
 
 **Respuesta al feedback de la E1** ("los trade-offs podrían explicitarse todavía un poco más frente a algunas alternativas"): desde la v2.0 cada decisión tiene una tabla con lo que **ganaríamos** y lo que **perderíamos** con cada alternativa, y la **señal de reversión**, es decir, el dato observable que nos haría cambiar la decisión. Las decisiones abiertas de la E1 (D-05, D-06, D-08 y A1–A5) quedan cerradas con evidencia de ejecución.
 
@@ -22,6 +22,10 @@ Estado: ✅ aceptada · 🟡 abierta · 🔁 reemplazada. Versión 2.0 (Entrega 
 | D-13 | 2026-11 | Dos queries de streaming encadenadas (Landing→Bronze y Bronze→Silver/Gold) con checkpoint propio | ✅ |
 | D-14 | 2026-11 | Silver compacta los *small files* de Bronze (1 archivo por fecha) | ✅ |
 | D-15 | 2026-11 | Parseo tolerante (`try_to_timestamp`, `try_cast`) con ANSI activo: un dato malo va a quarantine, no corta el stream | ✅ |
+| D-16 | 2026-12 | Q3 particiona por severidad y re-agrega el mart desde conteos (no promedia tasas) | ✅ |
+| D-17 | 2026-12 | GenAI: tokens nulos (no 0) antes de schema v2; costo por 1.000 tokens sólo con eventos que traen tokens | ✅ |
+| D-18 | 2026-12 | Marts batch en una etapa `gold_batch`; el mart GenAI se arma en el mismo `foreachBatch` que el de uso | ✅ |
+| D-19 | 2026-12 | En Cassandra las fechas se llaman `ticket_date` / `usage_date` en lugar de `date` | ✅ |
 
 ---
 
@@ -166,3 +170,42 @@ Estado: ✅ aceptada · 🟡 abierta · 🔁 reemplazada. Versión 2.0 (Entrega 
 - **Contexto:** Spark 4 activa ANSI por defecto: `to_timestamp('no-es-fecha')` lanza excepción y corta el stream. Lo detectó un test (`test_reglas_bloqueantes_van_a_quarantine_con_rule_id[Q00]`).
 - **Decisión:** `try_to_timestamp` y `try_cast`; el registro queda con nulo y la regla Q00/Q04 lo manda a quarantine o lo marca.
 - **Trade-off:** desactivar ANSI resolvería lo mismo de forma global, pero escondería errores de tipos en el resto del código.
+
+---
+
+## Decisiones de la entrega final
+
+### D-16 · Q3: partición por severidad y tasas recalculadas desde conteos (nueva)
+- **Contexto:** la consulta 7.4.3 pide la evolución diaria de los tickets críticos y de la tasa de SLA breach en los últimos 30 días, sin filtrar por organización. El mart `tickets_by_org_date` tiene grano org × día × severidad (consigna 7.3).
+- **Decisión:** la tabla `tickets_by_severity_day` usa `PRIMARY KEY ((severity), ticket_date)` con clustering por fecha DESC: la consulta lee una sola partición (`severity = 'critical'`) y el rango de 30 días sale ordenado. El mart guarda conteos y sumas (`tickets`, `sla_breached_tickets`, `csat_sum`, `csat_responses`) y el serving re-agrega todas las orgs recalculando `sla_breach_rate` y `csat_avg` desde esos conteos. La tasa es por severidad (breaches críticos / tickets críticos). Los días sin tickets críticos no tienen fila.
+- **Volumen:** 1.000 tickets, 56 críticos; en los últimos 30 días hay 17 críticos en 15 días.
+
+| Alternativa | Ganaríamos | Perderíamos | Señal de reversión |
+|---|---|---|---|
+| **`((severity), ticket_date)` + conteos (elegida)** | Una partición por consulta; tasas correctas al sumar orgs | Sólo 4 particiones: a escala de años cada una crece sin límite | Particiones > ~100 MB: agregar un bucket de mes `((severity, month), ticket_date)` |
+| `((org_id), date, severity)` | Detalle por org | Q3 no filtra por org: obligaría a leer las 80 particiones | Que Soporte pida la consulta por org |
+| Promediar las tasas de cada org | Nada que guardar aparte | Resultado incorrecto: 2 breaches / 3 tickets = 0,67, pero el promedio de 0,5 y 1,0 da 0,75 (probado en `test_tickets_mart_y_q3_recalculan_tasas_desde_conteos`) | — |
+
+### D-17 · GenAI: tokens nulos antes de schema v2 y costo por 1.000 tokens (nueva)
+- **Contexto:** `genai_tokens` sólo existe desde el 18/07/2025 (schema v2). Antes de esa fecha hay 1.026 eventos del servicio genai con costo pero sin tokens; desde esa fecha, 3.132 con tokens.
+- **Decisión:** `genai_tokens_by_org_date` (org × día, sólo `service = genai`) incluye todos los días con eventos genai. En los días con sólo eventos v1, `genai_tokens` queda **nulo** (sin dato) y el costo se conserva. `genai_cost_usd` es la suma de `cost_usd_increment` (costo estimado a partir de los incrementos reportados). `cost_per_1k_tokens_usd` divide sólo el costo de los eventos que traen tokens (`cost_with_tokens_usd`) por los tokens, para que numerador y denominador sean el mismo universo.
+
+| Alternativa | Ganaríamos | Perderíamos | Señal de reversión |
+|---|---|---|---|
+| **Nulo + costo conservado (elegida)** | No se inventan datos ni se pierde costo; el corte v1/v2 queda visible | Los consumidores tienen que tratar el nulo | — |
+| Tokens = 0 antes de v2 | Sin nulos | Se lee como "no consumió", que es falso | — |
+| Publicar sólo los días con tokens | Tabla más simple | Desaparece el costo genai previo al 18/07 | Que Producto sólo quiera la serie con tokens |
+
+### D-18 · Etapa `gold_batch` y mart GenAI dentro del `foreachBatch` (nueva)
+- **Decisión:** `revenue_by_org_month` y `tickets_by_org_date` salen de fuentes batch (facturación y tickets), así que se arman en una etapa batch propia, `gold_batch`, después de `silver_masters`. `genai_tokens_by_org_date` sale de los eventos, así que se arma en `process_event_dates`, junto al mart de uso: reescribe las mismas fechas afectadas con overwrite dinámico y hereda la idempotencia, el manejo de late data y el backfill (D-01, D-05). La carga a Cassandra de Q3, Q4 y Q5 se hace en la etapa `serving` (como Q2): su frescura requerida es D+1.
+- **Control:** `gold_batch` registra en el run_log si el revenue del mart cuadra con la suma de `total_usd` de `fact_billing`.
+
+| Alternativa | Ganaríamos | Perderíamos | Señal de reversión |
+|---|---|---|---|
+| **`gold_batch` + GenAI en `foreachBatch` (elegida)** | Cada mart con la cadencia de su fuente; GenAI consistente con el mart de uso | Una etapa más en el orquestador | — |
+| Todo en `serving` o en `anomalies` | Menos etapas | Mezcla construcción de Gold con carga a Cassandra; no se puede correr el lake sin Cassandra | — |
+| GenAI como etapa batch aparte | Independiente del stream | Un tardío actualizaría el mart de uso pero no el de GenAI hasta otra corrida batch | — |
+
+### D-19 · Nombres de las columnas de fecha en Cassandra (nueva)
+- **Contexto:** el diseño preliminar (documento de diseño, 10.4) usaba `date` como clustering de Q3 y Q5.
+- **Decisión:** en Cassandra se usan `ticket_date` (Q3) y `usage_date` (Q5, igual que Q1). `date` también es un tipo de CQL; evitarlo como nombre de columna elimina cualquier ambigüedad en el CQL y en los drivers. En los Parquet de Gold se conserva `date`, como en el diseño, y el serving renombra la columna al cargar.

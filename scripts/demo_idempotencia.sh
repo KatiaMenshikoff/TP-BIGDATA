@@ -3,11 +3,11 @@
 #   corrida 1: pipeline completo desde un lake limpio
 #   corrida 2: misma corrida otra vez (checkpoints intactos → el stream no relee archivos ya confirmados)
 #   corrida 3: backfill forzado de Silver/Gold/Cassandra para TODAS las fechas (reprocesamiento completo)
-# Salida: evidence/e2/idempotencia/{corrida_1,corrida_2,corrida_3}.json y resumen.md
+# Salida: evidence/final/idempotencia/{corrida_1,corrida_2,corrida_3}.json y resumen.md
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PY="${PYTHON:-$( [ -x .venv/bin/python ] && echo .venv/bin/python || echo python3 )}"
-OUT=evidence/e2/idempotencia
+OUT=evidence/final/idempotencia
 mkdir -p "$OUT"
 scripts/reset.sh
 scripts/run_pipeline.sh 2>&1 | grep -E "run_log|run_id" | tee "$OUT/corrida_1.log"

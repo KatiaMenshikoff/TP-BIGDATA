@@ -2,6 +2,19 @@
 
 Todo se regenera con scripts: no hay pasos manuales.
 
+## Entrega final · `final/`
+
+Mismo contenido que `e2/` (tabla siguiente), regenerado con el pipeline final: `PYTHONPATH=src python -m cpa.evidence` escribe en `evidence/final/` y las demos en `final/idempotencia/` y `final/late_data/`. `evidence/e2/` queda como se entregó.
+
+Lo nuevo respecto de la E2:
+
+| Carpeta / archivo | Qué demuestra (consigna 7.4 / 7.5) | Cómo se regenera |
+|---|---|---|
+| `final/lake_inventory.md` · `.json` | Incluye `silver.fact_tickets` y los 3 marts nuevos, y las filas de las 5 tablas de Cassandra | `python -m cpa.evidence` |
+| `final/muestras/gold_revenue_by_org_month.csv` · `gold_tickets_by_org_date.csv` · `gold_genai_tokens_by_org_date.csv` | Muestras de los marts de Q4, Q3 y Q5 | idem |
+| `final/serving/cqlsh_consultas.txt` | CQL de las 5 consultas (Q1 a Q5) con su salida en `cqlsh` | idem (con `cpa-cassandra` corriendo) |
+| `tests_output.txt` | Resultado de `pytest` (28 pruebas) | `pytest -q tests > evidence/tests_output.txt` |
+
 ## Entrega 2 · `e2/`
 
 Regenerar: `PYTHONPATH=src python -m cpa.evidence` (lee el lake y Cassandra), más las dos demos.

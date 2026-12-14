@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Late data (D-05): corre el stream a Bronze + reconciliación en lakes temporales con watermarks cortos
 # para mostrar qué pasaría con un delay "típico" y que ningún tardío se pierde en silencio (van a quarantine).
-# Salida: evidence/e2/late_data/<delay>.json y resumen.md. No toca el lake principal.
+# Salida: evidence/final/late_data/<delay>.json y resumen.md. No toca el lake principal.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PY="${PYTHON:-$( [ -x .venv/bin/python ] && echo .venv/bin/python || echo python3 )}"
-OUT=evidence/e2/late_data
+OUT=evidence/final/late_data
 mkdir -p "$OUT"
 for DELAY in "1 day" "7 days" "30 days" "62 days"; do
   TAG="${DELAY// /_}"

@@ -1,6 +1,6 @@
-"""Genera evidence/e2/: rutas, tamaños, conteos, unicidad, quarantine, run_log, streaming, anomalías y serving.
+"""Genera evidence/final/: rutas, tamaños, conteos, unicidad, quarantine, run_log, streaming, anomalías y serving.
 
-    PYTHONPATH=src python -m cpa.evidence                       # todo → evidence/e2
+    PYTHONPATH=src python -m cpa.evidence                       # todo → evidence/final (evidence/e2 queda como se entregó)
     PYTHONPATH=src python -m cpa.evidence --snapshot out.json   # sólo conteos (lo usa la demo de idempotencia)
 Todo lo que se escribe acá se regenera desde el lake: no hay pasos manuales.
 """
@@ -25,11 +25,17 @@ TABLES = [  # (zona, tabla, clave única esperada o None)
     ("bronze", "nps_surveys", ["org_id", "survey_date"]), ("bronze", "usage_events", ["event_id"]),
     ("silver", "dim_org", ["org_id", "valid_from"]), ("silver", "dim_user", ["user_id"]),
     ("silver", "dim_resource", ["resource_id"]), ("silver", "fact_billing", ["invoice_id"]),
-    ("silver", "fact_usage_events", ["event_id"]),
+    ("silver", "fact_usage_events", ["event_id"]), ("silver", "fact_tickets", ["ticket_id"]),
     ("gold", "org_daily_usage_by_service", ["org_id", "usage_date", "service"]),
     ("gold", "cost_anomaly_mart", ["org_id", "date", "service"]),
+    ("gold", "revenue_by_org_month", ["org_id", "month"]),
+    ("gold", "tickets_by_org_date", ["org_id", "date", "severity"]),
+    ("gold", "genai_tokens_by_org_date", ["org_id", "date"]),
     ("quarantine", "silver_usage_events", None), ("quarantine", "late_events", None),
 ]
+
+CASSANDRA_TABLES = ["usage_by_org_day_service", "cost_14d_by_org_service", "tickets_by_severity_day",  # Q1 a Q5
+                    "revenue_by_org_month", "genai_by_org_day"]
 
 
 def rel(path: str) -> str:
@@ -63,7 +69,7 @@ def snapshot(spark, cfg) -> dict:
 
         s = Serving(cfg["cassandra"]["keyspace"])
         s.session.set_keyspace(s.keyspace)
-        out["cassandra"] = {t: s.count(t) for t in ["usage_by_org_day_service", "cost_14d_by_org_service"]}
+        out["cassandra"] = {t: s.count(t) for t in CASSANDRA_TABLES}
         s.close()
     except Exception as exc:  # sin Cassandra la evidencia del lake se genera igual
         out["cassandra"] = {"error": str(exc)[:200]}
@@ -136,7 +142,7 @@ def streaming_summary(cfg) -> list[dict]:
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=os.path.join(ROOT, "evidence", "e2"))
+    ap.add_argument("--out", default=os.path.join(ROOT, "evidence", "final"))
     ap.add_argument("--snapshot", default=None, help="sólo escribe el snapshot de conteos en este archivo")
     ap.add_argument("--lake-root", default=None)
     args = ap.parse_args(argv)
@@ -191,6 +197,12 @@ def main(argv=None) -> None:
                   fh, indent=1, default=str)
     gold = spark.read.parquet(os.path.join(cfg["paths"]["gold"], "org_daily_usage_by_service"))
     write_csv(gold.orderBy(F.desc("daily_cost_usd")), os.path.join(out, "muestras", "gold_top20_costo.csv"), 20)
+    # Muestras de los marts de la entrega final (Q3, Q4, Q5)
+    for name, order in [("revenue_by_org_month", F.desc("revenue_usd")), ("tickets_by_org_date", F.desc("date")),
+                        ("genai_tokens_by_org_date", F.desc("genai_tokens"))]:
+        path = os.path.join(cfg["paths"]["gold"], name)
+        if os.path.isdir(path):
+            write_csv(spark.read.parquet(path).orderBy(order), os.path.join(out, "muestras", f"gold_{name}.csv"), 15)
     dim_org = spark.read.parquet(os.path.join(cfg["paths"]["silver"], "dim_org"))
     write_csv(dim_org.select("org_id", "org_name", "plan_tier", "lifecycle_stage", "record_hash", "valid_from",
                              "valid_to", "is_current"), os.path.join(out, "muestras", "silver_dim_org_scd2.csv"), 10)
